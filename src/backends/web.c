@@ -115,6 +115,44 @@ void platformLog(MAYBE_UNUSED const logType type, const char *format, va_list va
     vfprintf(stdout, format, va);
 }
 
+// WebGL state queries can synchronize with the GPU. Shadow the two states
+// the explicit-swap blitter reads on every presentation.
+EM_JS(void, cachePresentationState, (), {
+    const gl = GL.currentContext.GLctx;
+    const getParameter = gl.getParameter.bind(gl);
+    const bindFramebuffer = gl.bindFramebuffer.bind(gl);
+    const deleteFramebuffer = gl.deleteFramebuffer.bind(gl);
+    const enable = gl.enable.bind(gl);
+    const disable = gl.disable.bind(gl);
+    let framebuffer = getParameter(0x8CA6); // DRAW_FRAMEBUFFER_BINDING
+    let scissor = getParameter(0x0C11); // SCISSOR_TEST
+    gl.getParameter = function(parameter) {
+        if (parameter === 0x8CA6) return framebuffer;
+        if (parameter === 0x0C11) return scissor;
+        return getParameter(parameter);
+    };
+    gl.bindFramebuffer = function(target, value) {
+        bindFramebuffer(target, value);
+        if (target === 0x8D40 || target === 0x8CA9) framebuffer = value;
+    };
+    gl.deleteFramebuffer = function(value) {
+        deleteFramebuffer(value);
+        if (framebuffer === value) framebuffer = null;
+    };
+    gl.enable = function(capability) {
+        enable(capability);
+        if (capability === 0x0C11) scissor = true;
+    };
+    gl.disable = function(capability) {
+        disable(capability);
+        if (capability === 0x0C11) scissor = false;
+    };
+    gl.canvas.addEventListener("webglcontextrestored", function() {
+        framebuffer = getParameter(0x8CA6);
+        scissor = getParameter(0x0C11);
+    });
+});
+
 bool platformInit(int32_t reqW, int32_t reqH, MAYBE_UNUSED const char *title, MAYBE_UNUSED bool headless) {
     EmscriptenWebGLContextAttributes attrs;
     emscripten_webgl_init_context_attributes(&attrs);
@@ -138,6 +176,7 @@ bool platformInit(int32_t reqW, int32_t reqH, MAYBE_UNUSED const char *title, MA
     }
 
     emscripten_webgl_make_context_current(ctx);
+    cachePresentationState();
 
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
