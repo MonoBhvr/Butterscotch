@@ -103,6 +103,14 @@ void requestRunnerExit() {
     gRequestedRunnerExit = true;
 }
 
+// Ebot instrumentation: monotonic total of executed game steps (Runner_step calls).
+// Sample from JS with wall-clock deltas for a true steps/sec measurement that is
+// immune to page-level virtual-clock scaling.
+int ebotGetFrameCount() {
+    if (gRunner == NULL) return 0;
+    return gRunner->frameCount;
+}
+
 void platformLog(MAYBE_UNUSED const logType type, const char *format, va_list va) {
     vfprintf(stdout, format, va);
 }
