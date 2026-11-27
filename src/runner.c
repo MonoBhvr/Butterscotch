@@ -4888,6 +4888,28 @@ char* Runner_dumpStateJson(Runner* runner) {
 
     JsonWriter_propertyInt(&w, "frame", runner->frameCount);
 
+    // Code-map entries bound by --code-map files (generic function registry).
+    JsonWriter_key(&w, "codeMap");
+    JsonWriter_beginArray(&w);
+    repeat(shlen(runner->codeMap), ci) {
+        JsonWriter_beginObject(&w);
+        JsonWriter_propertyString(&w, "name", runner->codeMap[ci].key);
+        JsonWriter_propertyString(&w, "op", runner->codeMap[ci].op);
+        JsonWriter_endObject(&w);
+    }
+    JsonWriter_endArray(&w);
+
+    // Audio-map entries bound by --audio-map files (generic sound resolver).
+    JsonWriter_key(&w, "audioMap");
+    JsonWriter_beginArray(&w);
+    repeat(shlen(runner->audioMap), ai) {
+        JsonWriter_beginObject(&w);
+        JsonWriter_propertyString(&w, "name", runner->audioMap[ai].key);
+        JsonWriter_propertyString(&w, "file", runner->audioMap[ai].value);
+        JsonWriter_endObject(&w);
+    }
+    JsonWriter_endArray(&w);
+
     // Room info
     JsonWriter_key(&w, "room");
     JsonWriter_beginObject(&w);
@@ -5170,5 +5192,15 @@ void Runner_free(Runner* runner) {
     RunnerMouse_free(runner->mouse);
     if (runner->windowTitle)
         free(runner->windowTitle);
+    free(runner->languageOverride);
+    runner->languageOverride = nullptr;
+    StringPack_free(runner->stringPack);
+    runner->stringPack = nullptr;
+    StringPack_free(runner->stringLiterals);
+    runner->stringLiterals = nullptr;
+    CodeMap_free(runner->codeMap);
+    runner->codeMap = nullptr;
+    AudioMap_free(runner->audioMap);
+    runner->audioMap = nullptr;
     free(runner);
 }

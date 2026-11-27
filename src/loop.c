@@ -60,6 +60,14 @@
 #endif
 #include "noop_audio_system.h"
 #include "stb_ds.h"
+#include "font_map.h"
+#include "pack_manifest.h"
+#include "sprite_map.h"
+#include "code_patch.h"
+#include "audio_map.h"
+#include "audio_root.h"
+#include "code_map.h"
+#include "json_reader.h"
 #include "stb_image_write.h"
 
 #include "utils.h"
@@ -332,6 +340,203 @@ static char* buildGameChangeTargetPath(const char* currentDataWinPath, const cha
     return newPath;
 }
 
+// ===[ game_change path indirection ]===
+// Generic --game-change-redirect support: maps a requested game_change
+// subpath to the file to load instead. Keys are forward-slash relative
+// subpaths exactly as the game computed them (leading slashes stripped,
+// backslashes normalized, consecutive slashes collapsed), e.g.
+// "chapter1_windows/data.win"; a bare
+// filename also matches as a fallback. Values are absolute paths (used
+// as-is) or paths relative to the directory holding the current data.win.
+// Deliberately generic: no game, platform, or chapter names appear here.
+
+// One redirect entry: keys and values are owned here (heap copies) and
+// freed with the table; later files win on key collision.
+typedef struct GameChangeRedirectEntry {
+    char* key;
+    char* value;
+} GameChangeRedirectEntry;
+
+// Normalizes one redirect key: backslashes become forward slashes,
+// leading slashes are stripped, and consecutive slashes collapse to one
+// (a game that returns via game_change("/../", ...) otherwise yields a
+// "..//data.win"-style key no entry can stably match). Always
+// NUL-terminates (truncating only on absurd lengths).
+static void normalizeRedirectKey(const char* raw, char* out, size_t outLen) {
+    if (outLen == 0) return;
+    while (*raw == '/' || *raw == '\\') raw++;
+    size_t i = 0;
+    bool lastWasSlash = false;
+    while (*raw != '\0' && i + 1 < outLen) {
+        char c = *raw++;
+        if (c == '\\') c = '/';
+        if (c == '/') {
+            if (lastWasSlash) continue;
+            lastWasSlash = true;
+        } else {
+            lastWasSlash = false;
+        }
+        out[i++] = c;
+    }
+    out[i] = '\0';
+}
+
+// Collapses consecutive '/' runs in place ("a//b" -> "a/b"). Applied to
+// the joined redirect key: the join always inserts a separator, so a working
+// directory with a trailing slash (e.g. a game returning via
+// game_change("/../", ...)) would otherwise yield an unstable
+// "..//data.win"-style key no entry can stably match.
+static void collapseSlashesInPlace(char* s) {
+    char* w = s;
+    bool lastWasSlash = false;
+    for (char* r = s; *r != '\0'; r++) {
+        if (*r == '/') {
+            if (lastWasSlash) continue;
+            lastWasSlash = true;
+        } else {
+            lastWasSlash = false;
+        }
+        *w++ = *r;
+    }
+    *w = '\0';
+}
+
+static bool isAbsoluteRedirectPath(const char* s) {
+    if (s == nullptr || s[0] == '\0') return false;
+    if (s[0] == '/' || s[0] == '\\') return true;
+    return isalpha((unsigned char) s[0]) != 0 && s[1] == ':';
+}
+
+static void freeRedirectTable(GameChangeRedirectEntry* table) {
+    // stb_ds string hashes in default mode own neither keys nor values.
+    repeat(shlen(table), i) {
+        free(table[i].key);
+        free(table[i].value);
+    }
+    shfree(table);
+}
+
+// Loads redirect files into a string-keyed hash (later files win on key
+// collision). *ok stays true when every file loads; any unreadable or
+// unparsable file logs an error and sets *ok to false. Non-string values
+// are skipped with a warning.
+static GameChangeRedirectEntry* loadGameChangeRedirects(char** paths, bool* ok) {
+    GameChangeRedirectEntry* table = nullptr;
+    repeat(arrlen(paths), pi) {
+        const char* path = paths[pi];
+        FILE* fp = fopen(path, "rb");
+        if (fp == nullptr) {
+            logError("Game-change redirect: cannot open '%s'\n", path);
+            *ok = false;
+            break;
+        }
+        if (fseek(fp, 0, SEEK_END) != 0) {
+            fclose(fp);
+            logError("Game-change redirect: cannot read '%s'\n", path);
+            *ok = false;
+            break;
+        }
+        long len = ftell(fp);
+        if (len < 0) {
+            fclose(fp);
+            logError("Game-change redirect: cannot read '%s'\n", path);
+            *ok = false;
+            break;
+        }
+        rewind(fp);
+        char* text = (char*) safeMalloc((size_t) len + 1);
+        size_t got = fread(text, 1, (size_t) len, fp);
+        fclose(fp);
+        if (got != (size_t) len) {
+            free(text);
+            logError("Game-change redirect: cannot read '%s'\n", path);
+            *ok = false;
+            break;
+        }
+        text[len] = '\0';
+        JsonValue* root = JsonReader_parse(text);
+        free(text);
+        if (root == nullptr || !JsonReader_isObject(root)) {
+            logError("Game-change redirect: file '%s' is not a JSON object\n", path);
+            JsonReader_free(root);
+            *ok = false;
+            break;
+        }
+        repeat(JsonReader_objectLength(root), i) {
+            const char* key = JsonReader_getJsonKeyByIndex(root, i);
+            JsonValue* val = JsonReader_getJsonValueByIndex(root, i);
+            if (key == nullptr || val == nullptr) continue;
+            if (!JsonReader_isString(val)) {
+                logWarn("Game-change redirect: entry '%s' in '%s' is not a string, skipping\n", key, path);
+                continue;
+            }
+            const char* value = JsonReader_getString(val);
+            char normKey[1024];
+            normalizeRedirectKey(key, normKey, sizeof(normKey));
+            char* valueCopy = safeStrdup(value != nullptr ? value : "");
+            int idx = shgeti(table, normKey);
+            if (idx >= 0) {
+                // Later files win: keep the stored key, replace the value.
+                free(table[idx].value);
+                table[idx].value = valueCopy;
+            } else {
+                shput(table, safeStrdup(normKey), valueCopy);
+            }
+        }
+        JsonReader_free(root);
+    }
+    if (!*ok) {
+        freeRedirectTable(table);
+        return nullptr;
+    }
+    return table;
+}
+
+// Returns an owned replacement path when a redirect entry matches the
+// request, or NULL when nothing matches (caller uses the computed path).
+// Sets *ok to false (after logging) when a redirect file cannot be loaded.
+static char* resolveGameChangeRedirect(char** paths, const char* currentDataWinPath, const char* workingDirectory, const char* dataWinFilename, bool* ok) {
+    *ok = true;
+    if (arrlen(paths) == 0) return nullptr;
+    GameChangeRedirectEntry* table = loadGameChangeRedirects(paths, ok);
+    if (!*ok || table == nullptr) return nullptr;
+    char fullKey[1024];
+    {
+        char normDir[768];
+        normalizeRedirectKey(workingDirectory, normDir, sizeof(normDir));
+        if (normDir[0] == '\0') {
+            snprintf(fullKey, sizeof(fullKey), "%s", dataWinFilename);
+        } else {
+            snprintf(fullKey, sizeof(fullKey), "%s/%s", normDir, dataWinFilename);
+        }
+        collapseSlashesInPlace(fullKey);
+    }
+    int idx = shgeti(table, fullKey);
+    if (idx < 0) idx = shgeti(table, dataWinFilename);
+    char* result = nullptr;
+    if (idx >= 0) {
+        const char* mapped = table[idx].value;
+        if (mapped[0] == '\0') {
+            logWarn("Game-change redirect: entry for '%s' is empty, ignoring\n", fullKey);
+        } else if (isAbsoluteRedirectPath(mapped)) {
+            result = safeStrdup(mapped);
+        } else {
+            char* parentDir = safeStrdup(currentDataWinPath);
+            bsGetDirname(parentDir);
+            bool needSep = parentDir[0] != '\0' && parentDir[strlen(parentDir) - 1] != '/' && parentDir[strlen(parentDir) - 1] != '\\';
+            size_t outLen = strlen(parentDir) + (needSep ? 1 : 0) + strlen(mapped) + 1;
+            result = (char*) safeMalloc(outLen);
+            snprintf(result, outLen, "%s%s%s", parentDir, needSep ? "/" : "", mapped);
+            free(parentDir);
+        }
+        if (result != nullptr) {
+            logInfo("Game-change redirect: '%s' -> '%s'\n", fullKey, result);
+        }
+    }
+    freeRedirectTable(table);
+    return result;
+}
+
 // ===[ SCREENSHOT ]===
 // Reads the contents of an FBO (use 0 for the default framebuffer) into a PNG file.
 // If forceOpaque is true, the alpha channel is overwritten with 255, fixing any clobbering done by blending modes.
@@ -520,6 +725,10 @@ int loop(CommandLineArgs args, const char *argv0) {
     timeBeginPeriod(1);
 #endif
     char* currentDataWinPath = safeStrdup(args.dataWinPath);
+    // What the running game asked game_change to load ("<working dir>/<file>",
+    // as expressed by the requester). NULL on a direct boot. Re-resolved into
+    // a pack manifest entry every iteration; freed when replaced at handoff.
+    char* currentRequestSubpath = nullptr;
     char** currentGameArgs = args.gameArgs;
     repeat(arrlen(args.gameArgs), i) {
         arrput(currentGameArgs, args.gameArgs[i]);
@@ -599,6 +808,117 @@ int loop(CommandLineArgs args, const char *argv0) {
 
         Gen8* gen8 = &dataWin->gen8;
         logInfo("Loaded \"%s\" (%d) successfully! [WAD Version %u / GameMaker version %u.%u.%u.%u]\n", gen8->name, gen8->gameID, gen8->wadVersion, dataWin->detectedFormat.major, dataWin->detectedFormat.minor, dataWin->detectedFormat.release, dataWin->detectedFormat.build);
+
+        // Generic per-game pack resolution: a --pack-manifest entry matching
+        // this data.win fully defines the iteration's pack set; no match (or
+        // no manifest flag) keeps the command-line pack flags. The effective
+        // arrays below borrow their elements (argv strings or manifest-owned
+        // resolved paths), so only the manifest table itself is freed later.
+        bool packManifestFailed = false;
+        PackManifestEntry* packManifestTable = PackManifest_load(args.packManifestPaths, &packManifestFailed);
+        if (packManifestFailed) {
+            PackManifest_free(packManifestTable);
+            DataWin_free(dataWin);
+            PreProcessedStuff_free();
+            return 1;
+        }
+        PackManifestEntry* packEntry = PackManifest_resolve(packManifestTable, currentRequestSubpath, currentDataWinPath);
+        char** effStringPackPaths = packEntry != nullptr ? packEntry->stringPack : args.stringPackPaths;
+        char** effStringLiteralPaths = packEntry != nullptr ? packEntry->stringLiterals : args.stringLiteralPaths;
+        char** effFontMapPaths = packEntry != nullptr ? packEntry->fontMap : args.fontMapPaths;
+        char** effSpriteMapPaths = packEntry != nullptr ? packEntry->spriteMap : args.spriteMapPaths;
+        char** effCodeMapPaths = packEntry != nullptr ? packEntry->codeMap : args.codeMapPaths;
+        char** effCodePatchPaths = packEntry != nullptr ? packEntry->codePatch : args.codePatchPaths;
+        char** effAudioMapPaths = packEntry != nullptr ? packEntry->audioMap : args.audioMapPaths;
+        // Generic external-audio search roots: a matched entry's own
+        // audio-root list wins for that target; when the entry has none the
+        // global --audio-root list still applies (an explicit user flag is
+        // never silently dropped). Installed on this iteration's audio system
+        // below, which owns the copy.
+        char** effAudioRootPaths = args.audioRootPaths;
+        if (packEntry != nullptr && arrlen(packEntry->audioRoot) > 0) {
+            effAudioRootPaths = packEntry->audioRoot;
+        }
+
+        // Generic mod-loading: font-asset resolver. The map is consumed here,
+        // before any renderer sizes its texture tables, so appended pages are
+        // visible to every backend; the DataWin owns the result.
+        {
+            FontMapEntry* fontMap = nullptr;
+            bool fontMapOk = true;
+            repeat(arrlen(effFontMapPaths), i) {
+                if (!FontMap_loadFile(&fontMap, effFontMapPaths[i])) {
+                    fontMapOk = false;
+                    break;
+                }
+            }
+            if (fontMapOk && fontMap != nullptr) {
+                if (arrlen(effFontMapPaths) > 1) {
+                    logInfo("Font maps loaded: %d entries from %d file(s)\n", (int) shlen(fontMap), (int) arrlen(effFontMapPaths));
+                }
+                fontMapOk = FontMap_apply(dataWin, fontMap);
+            }
+            FontMap_free(fontMap);
+            if (!fontMapOk) {
+                DataWin_free(dataWin);
+                PreProcessedStuff_free();
+                return 1;
+            }
+        }
+
+        // Generic mod-loading: bytecode patch pack. Consumed first, before
+        // any other map, so the patched CODE/VARI/FUNC/SCPT/GLOB/STRG tables
+        // are what every later consumer (string literals, sprite maps, the
+        // VM's code-index tables) sees; the DataWin owns the result.
+        {
+            CodePatch* codePatch = nullptr;
+            bool codePatchOk = true;
+            repeat(arrlen(effCodePatchPaths), i) {
+                if (!CodePatch_loadFile(&codePatch, effCodePatchPaths[i])) {
+                    codePatchOk = false;
+                    break;
+                }
+            }
+            if (codePatchOk && codePatch != nullptr) {
+                if (arrlen(effCodePatchPaths) > 1) {
+                    logInfo("Code patches loaded from %d file(s)\n", (int) arrlen(effCodePatchPaths));
+                }
+                codePatchOk = CodePatch_apply(dataWin, codePatch);
+            }
+            CodePatch_free(codePatch);
+            if (!codePatchOk) {
+                DataWin_free(dataWin);
+                PreProcessedStuff_free();
+                return 1;
+            }
+        }
+
+        // Generic mod-loading: sprite/texture asset resolver. The map is
+        // consumed here, before any renderer sizes its texture tables, so
+        // appended pages are visible to every backend; the DataWin owns the
+        // result.
+        {
+            SpriteMapEntry* spriteMap = nullptr;
+            bool spriteMapOk = true;
+            repeat(arrlen(effSpriteMapPaths), i) {
+                if (!SpriteMap_loadFile(&spriteMap, effSpriteMapPaths[i])) {
+                    spriteMapOk = false;
+                    break;
+                }
+            }
+            if (spriteMapOk && spriteMap != nullptr) {
+                if (arrlen(effSpriteMapPaths) > 1) {
+                    logInfo("Sprite maps loaded: %d entries from %d file(s)\n", (int) shlen(spriteMap), (int) arrlen(effSpriteMapPaths));
+                }
+                spriteMapOk = SpriteMap_apply(dataWin, spriteMap);
+            }
+            SpriteMap_free(spriteMap);
+            if (!spriteMapOk) {
+                DataWin_free(dataWin);
+                PreProcessedStuff_free();
+                return 1;
+            }
+        }
 
 #ifdef HAVE_MALLINFO2
         {
@@ -815,6 +1135,12 @@ int loop(CommandLineArgs args, const char *argv0) {
         const char* savePath = args.saveFolder != nullptr ? args.saveFolder : dataWinDir;
         OverlayFileSystem* overlayFs = OverlayFileSystem_create(dataWinDir, savePath);
         free(dataWinDir);
+        // Generic external-file search roots: the same effective root list
+        // the audio system searches also covers general file opens (Included
+        // Files the bundle copy lacks, e.g. a chapter dir holding its own
+        // sibling files). Save/bundle hits always win; with no roots the
+        // overlay behaves exactly as before. The file system owns its copy.
+        OverlayFileSystem_setExternalRoots(overlayFs, effAudioRootPaths);
 
         gfx = args.renderer;
 
@@ -972,6 +1298,10 @@ int loop(CommandLineArgs args, const char *argv0) {
             audioSystem = (AudioSystem*) NoopAudioSystem_create();
 #endif
         }
+        // Generic external-audio roots: the audio system owns its copy, so it
+        // outlives the manifest table (freed once every pack is loaded) and is
+        // released right before the audio system itself.
+        AudioSystem_setExternalRoots(audioSystem, effAudioRootPaths);
 
         // Initialize the runner
         Runner* runner = Runner_create(dataWin, vm, renderer, (FileSystem*) overlayFs, audioSystem, args.seed);
@@ -991,6 +1321,112 @@ int loop(CommandLineArgs args, const char *argv0) {
         }
         runner->debugMode = args.debug;
         runner->osType = args.osType;
+        // Generic mod-loading: language override + string-pack provider.
+        // The pack table is runner-owned (freed by Runner_free); paths in
+        // args are only borrowed for loading here.
+        if (args.languageOverride != nullptr) {
+            runner->languageOverride = safeStrdup(args.languageOverride);
+            logInfo("Language override: os_get_language() will report '%s'\n", runner->languageOverride);
+        }
+        repeat(arrlen(effStringPackPaths), i) {
+            if (!StringPack_loadFile(&runner->stringPack, effStringPackPaths[i])) {
+                Runner_free(runner);
+                OverlayFileSystem_destroy(overlayFs);
+                VM_free(vm);
+                DataWin_free(dataWin);
+                PreProcessedStuff_free();
+                return 1;
+            }
+        }
+        if (runner->stringPack != nullptr) {
+            logInfo("String packs loaded: %d entries from %d file(s)\n", (int) shlen(runner->stringPack), (int) arrlen(effStringPackPaths));
+        }
+        // Generic mod-loading: repeatable --string-literals files, applied to
+        // this iteration's DataWin before the game runs. The table is
+        // runner-owned (freed by Runner_free) because repointed STRG slots
+        // borrow its values for the rest of the run.
+        repeat(arrlen(effStringLiteralPaths), i) {
+            if (!StringPack_loadFile(&runner->stringLiterals, effStringLiteralPaths[i])) {
+                Runner_free(runner);
+                OverlayFileSystem_destroy(overlayFs);
+                VM_free(vm);
+                DataWin_free(dataWin);
+                PreProcessedStuff_free();
+                return 1;
+            }
+        }
+        if (runner->stringLiterals != nullptr) {
+            logInfo("String literal files loaded: %d entries from %d file(s)\n", (int) shlen(runner->stringLiterals), (int) arrlen(effStringLiteralPaths));
+            StringPack_applyLiterals(dataWin, runner->stringLiterals);
+        }
+        // Generic mod-loading: repeatable --audio-map files. The table is
+        // runner-owned (freed by Runner_free); its bytes are applied to this
+        // iteration's DataWin before any sound plays, so what is staged here
+        // is exactly what every audio backend decodes.
+        repeat(arrlen(effAudioMapPaths), i) {
+            if (!AudioMap_loadFile(&runner->audioMap, effAudioMapPaths[i])) {
+                Runner_free(runner);
+                OverlayFileSystem_destroy(overlayFs);
+                VM_free(vm);
+                DataWin_free(dataWin);
+                PreProcessedStuff_free();
+                return 1;
+            }
+        }
+        if (runner->audioMap != nullptr) {
+            if (arrlen(effAudioMapPaths) > 1) {
+                logInfo("Audio maps loaded: %d entries from %d file(s)\n", (int) shlen(runner->audioMap), (int) arrlen(effAudioMapPaths));
+            }
+            if (!AudioMap_apply(dataWin, runner->audioMap)) {
+                Runner_free(runner);
+                OverlayFileSystem_destroy(overlayFs);
+                VM_free(vm);
+                DataWin_free(dataWin);
+                PreProcessedStuff_free();
+                return 1;
+            }
+            // Sounds the map added (absent from the booted game) landed past
+            // the SOND table Runner_create indexed, so register them by name:
+            // asset_get_index and every asset_id lookup resolve through this
+            // table. Present-at-create names are already indexed; only the
+            // appended slots are missing, so this is a no-op for pure
+            // redirect maps.
+            repeat(dataWin->sond.count, si) {
+                if (!dataWin->sond.sounds[si].present) continue;
+                const char* sname = dataWin->sond.sounds[si].name;
+                if (sname == nullptr) continue;
+                if (shgeti(runner->assetsByName, (char*) sname) < 0) {
+                    shput(runner->assetsByName, (char*) sname, (int32_t) si);
+                }
+            }
+        }
+        // Generic mod-loading: repeatable --code-map files. The table is
+        // runner-owned (freed by Runner_free); binding happens against this
+        // iteration's VM so cached call targets repoint before the game runs.
+        repeat(arrlen(effCodeMapPaths), i) {
+            if (!CodeMap_loadFile(&runner->codeMap, effCodeMapPaths[i])) {
+                Runner_free(runner);
+                OverlayFileSystem_destroy(overlayFs);
+                VM_free(vm);
+                DataWin_free(dataWin);
+                PreProcessedStuff_free();
+                return 1;
+            }
+        }
+        if (!CodeMap_apply(vm, runner->codeMap)) {
+            Runner_free(runner);
+            OverlayFileSystem_destroy(overlayFs);
+            VM_free(vm);
+            DataWin_free(dataWin);
+            PreProcessedStuff_free();
+            return 1;
+        }
+        if (runner->codeMap != nullptr) {
+            logInfo("Code maps loaded: %d entries from %d file(s)\n", (int) shlen(runner->codeMap), (int) arrlen(effCodeMapPaths));
+        }
+        // The manifest table's job ends once every pack class is loaded; the
+        // tables above own their data from here on.
+        PackManifest_free(packManifestTable);
         runner->setWindowSize = platformSetWindowSize;
         runner->getWindowSize = platformGetWindowSize;
         runner->setWindowTitle = platformSetWindowTitle;
@@ -1110,8 +1546,9 @@ int loop(CommandLineArgs args, const char *argv0) {
                 InputRecording_processFrame(globalInputRecording, runner->keyboard, inputFrameCount++);
             }
 
-            // Go to next room
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_PAGEUP)) {
+            // Go to next room (PageUp; F9 alias for keyboards without PgUp)
+            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_PAGEUP)
+                || RunnerKeyboard_checkPressed(runner->keyboard, VK_F9)) {
                 DataWin* dw = runner->dataWin;
                 if ((int32_t) dw->gen8.roomOrderCount > runner->currentRoomOrderPosition + 1) {
                     int32_t nextIdx = dw->gen8.roomOrder[runner->currentRoomOrderPosition + 1];
@@ -1121,8 +1558,9 @@ int loop(CommandLineArgs args, const char *argv0) {
                 }
             }
 
-            // Go to previous room
-            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_PAGEDOWN)) {
+            // Go to previous room (PageDown; F7 alias for keyboards without PgDn)
+            if (RunnerKeyboard_checkPressed(runner->keyboard, VK_PAGEDOWN)
+                || RunnerKeyboard_checkPressed(runner->keyboard, VK_F7)) {
                 DataWin* dw = runner->dataWin;
                 if (runner->currentRoomOrderPosition > 0) {
                     int32_t prevIdx = dw->gen8.roomOrder[runner->currentRoomOrderPosition - 1];
@@ -1491,6 +1929,8 @@ int loop(CommandLineArgs args, const char *argv0) {
         runner->pendingLaunchParameters = nullptr;
 
         // Cleanup
+        AudioRoot_freePaths(runner->audioSystem->externalRoots);
+        runner->audioSystem->externalRoots = nullptr;
         runner->audioSystem->vtable->destroy(runner->audioSystem);
         runner->audioSystem = nullptr;
         renderer->vtable->destroy(renderer);
@@ -1587,9 +2027,50 @@ int loop(CommandLineArgs args, const char *argv0) {
                 return 1;
             }
 
+            // Generic path indirection: a --game-change-redirect entry for
+            // the requested subpath replaces the computed target file.
+            // Unmatched targets (and no redirect flag at all) load as
+            // computed, so existing behavior is unchanged by default.
+            bool redirectOk = true;
+            char* redirected = resolveGameChangeRedirect(args.gameChangeRedirectPaths, currentDataWinPath, nextWorkingDirectory, dataWinFilename, &redirectOk);
+            if (!redirectOk) {
+                logError("Runner: Failed to load --game-change-redirect file! Shutting down...\n");
+                free(newPath);
+                free(nextWorkingDirectory);
+                free(nextLaunchParameters);
+                free(currentDataWinPath);
+                repeat(arrlen(newArguments), i) {
+                    free(newArguments[i]);
+                }
+                arrfree(newArguments);
+                repeat(arrlen(currentGameArgs), j) {
+                    free(currentGameArgs[j]);
+                }
+                arrfree(currentGameArgs);
+                return 1;
+            }
+            if (redirected != nullptr) {
+                free(newPath);
+                newPath = redirected;
+            }
+
             free(currentDataWinPath);
             currentDataWinPath = newPath;
             args.dataWinPath = currentDataWinPath;
+
+            // Remember what the game asked for ("<working dir>/<file>"), so
+            // the next iteration resolves its pack manifest entry for the
+            // game being loaded rather than the one being left. Slashes are
+            // collapsed so the key is stable ("/../" + "data.win" would
+            // otherwise join as "/..//data.win"); PackManifest_resolve
+            // normalizes before matching.
+            {
+                char requested[4096];
+                snprintf(requested, sizeof(requested), "%s/%s", nextWorkingDirectory, dataWinFilename);
+                collapseSlashesInPlace(requested);
+                free(currentRequestSubpath);
+                currentRequestSubpath = safeStrdup(requested);
+            }
 
             // Rebuild the gameArgs
             // First, we'll remove ALL args except the first one (which is the argv[0])
@@ -1640,4 +2121,20 @@ void freeCommandLineArgs(CommandLineArgs* args) {
     shfree(args->disassemble);
     repeat(arrlen(args->gameArgs), i) free(args->gameArgs[i]);
     arrfree(args->gameArgs);
+    // stringPackPaths elements are unowned argv pointers; only the array itself is owned.
+    arrfree(args->stringPackPaths);
+    // fontMapPaths elements are unowned argv pointers; only the array itself is owned.
+    arrfree(args->fontMapPaths);
+    // spriteMapPaths elements are unowned argv pointers; only the array itself is owned.
+    arrfree(args->spriteMapPaths);
+    // codeMapPaths elements are unowned argv pointers; only the array itself is owned.
+    arrfree(args->codeMapPaths);
+    // audioMapPaths elements are unowned argv pointers; only the array itself is owned.
+    arrfree(args->audioMapPaths);
+    // stringLiteralPaths elements are unowned argv pointers; only the array itself is owned.
+    arrfree(args->stringLiteralPaths);
+    // gameChangeRedirectPaths elements are unowned argv pointers; only the array itself is owned.
+    arrfree(args->gameChangeRedirectPaths);
+    // packManifestPaths elements are unowned argv pointers; only the array itself is owned.
+    arrfree(args->packManifestPaths);
 }

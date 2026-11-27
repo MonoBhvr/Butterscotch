@@ -17,9 +17,24 @@ typedef struct {
     FileSystem base;
     char* bundlePath; // includes trailing '/'
     char* savePath; // includes trailing '/'
+    // Generic external-file search roots: caller-supplied directories
+    // (stb array of owned strings, NULL when unconfigured) that hold files
+    // the running game expects beside its data.win but that the loaded
+    // bundle copy does not provide. Consulted by read-side resolution only
+    // (never by writes); the game's own save/bundle paths always win when
+    // the file exists there. Deliberately generic: no game, platform,
+    // chapter, directory, or file names appear here - roots are opaque
+    // directories and every request is matched by its own relative path
+    // first, then by its file name.
+    char** externalRoots;
 } OverlayFileSystem;
 
 OverlayFileSystem* OverlayFileSystem_create(const char* bundlePath, const char* savePath);
 void OverlayFileSystem_destroy(OverlayFileSystem* fs);
+
+// Installs the roots read-side resolution searches (owned by the file
+// system; any previous roots are freed). paths may be NULL/empty to clear
+// them, which restores the pre-flag behavior.
+void OverlayFileSystem_setExternalRoots(OverlayFileSystem* fs, char** paths);
 
 #endif /* _BS_OVERLAY_FILE_SYSTEM_H_ */

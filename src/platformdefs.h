@@ -124,6 +124,40 @@ typedef struct {
     char** gameArgs; // stb_ds array of owned strings, gameArgs[0] = runner executable path
     bool lazyRooms;
     StringBooleanEntry* eagerRooms; // stb_ds string-keyed set of room names
+    // Generic mod-loading: language reported by os_get_language() (NULL = default).
+    // Accepts any language code; no code is special-cased here.
+    const char* languageOverride;
+    // Generic mod-loading: repeatable --string-pack paths (stb_ds array of unowned argv strings).
+    char** stringPackPaths;
+    // Generic mod-loading: repeatable --string-literals paths (stb_ds array of unowned argv strings).
+    char** stringLiteralPaths;
+    // Generic mod-loading: repeatable --font-map paths (stb_ds array of unowned argv strings).
+    char** fontMapPaths;
+    // Generic mod-loading: repeatable --sprite-map paths (stb_ds array of unowned argv strings).
+    char** spriteMapPaths;
+    // Generic mod-loading: repeatable --code-map paths (stb_ds array of unowned argv strings).
+    char** codeMapPaths;
+    // Generic mod-loading: repeatable --code-patch files (stb_ds array of unowned argv strings).
+    // Each file swaps the loaded game's CODE/VARI/FUNC/SCPT/GLOB/STRG tables for mod-supplied versions.
+    char** codePatchPaths;
+    // Generic mod-loading: repeatable --audio-map paths (stb_ds array of unowned argv strings).
+    char** audioMapPaths;
+    // Generic external-audio search roots: repeatable --audio-root directories
+    // (stb_ds array of unowned argv strings). Tried in order when a requested
+    // audio file is absent from the loaded bundle; a matching --pack-manifest
+    // entry's own "audio-root" class replaces these for that game.
+    char** audioRootPaths;
+    // Generic game_change path indirection: repeatable --game-change-redirect
+    // paths (stb_ds array of unowned argv strings). Each file maps a requested
+    // game_change subpath to the file to load instead; no entry matches means
+    // the computed path is used unchanged.
+    char** gameChangeRedirectPaths;
+    // Generic per-game pack resolution: repeatable --pack-manifest paths
+    // (stb_ds array of unowned argv strings). Each file maps a data.win
+    // identity to that game's pack files; a matched game uses exactly its
+    // manifest entry, an unmatched game uses the --string-pack/--font-map/
+    // --sprite-map/--code-map/--code-patch/--audio-map/--audio-root/--string-literals flags above.
+    char** packManifestPaths;
     bool lazyTextures;
     bool lazyAudio;
     DataWinLoadType loadType;

@@ -433,6 +433,7 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
         target_include_directories(butterscotch PRIVATE ${CMAKE_SOURCE_DIR}/compat/getopt)
         add_compile_definitions(NO_STRTOK_R)
         add_compile_definitions(NO_STRCASECMP)
+        add_compile_definitions(NO_STRINGS_H)
     endif()
 
     # Butterscotch VM/interpreter profiler
@@ -467,7 +468,9 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
         # GLAD
         add_library(glad STATIC vendor/glad/src/glad.c)
         target_include_directories(glad PUBLIC vendor/glad/include)
-        target_compile_options(glad PRIVATE -Wno-unused-but-set-variable)
+        if(NOT MSVC)
+            target_compile_options(glad PRIVATE -Wno-unused-but-set-variable)
+        endif()
         set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} glad)
     endif()
     if(NOT MSVC)

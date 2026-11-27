@@ -210,6 +210,12 @@ void Instance_computeComponentsFromSpeed(Instance* inst) {
 }
 
 char* Instance_toStringFancy(Instance* inst, DataWin* dataWin) {
+    // Same cycle guard as GMLArray_toStringFancy: structs can reach
+    // themselves through arrays/methods; debug logs only.
+    static int fancyDepth = 0;
+    if (inst == nullptr) return safeStrdup("{}");
+    if (fancyDepth >= 6) return safeStrdup("{ ... }");
+    fancyDepth++;
     const IntRValueHashMap* map = &inst->selfVars;
     if (map->capacity == 0) return safeStrdup("{}");
     const IntRValueEntry* entries = map->entries;
@@ -273,5 +279,6 @@ char* Instance_toStringFancy(Instance* inst, DataWin* dataWin) {
     }
     }
     pos += snprintf(buf + pos, bufSize - pos, " }");
+    fancyDepth--;
     return buf;
 }

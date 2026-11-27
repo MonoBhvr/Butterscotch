@@ -90,6 +90,23 @@ static void printUsage(const char *argv0) {
         "    --load-type <type>                     - Specify how data.win is loaded, per-chunk or all at once\n"
         "    --disable-log-colours                  - Disable colours for warning, error, and debug logs\n"
         "    --disable-log-colors                   - Same as --disable-log-colours, but different spelling\n"
+        "    --language <code>                      - Override the language reported by os_get_language (any code)\n"
+        "    --string-pack <file.json>              - Load a string-pack JSON file (repeatable; later files win)\n"
+        "    --string-literals <file.json>          - Rewrite matching inline string constants at load (repeatable; later files win)\n"
+        "    --font-map <map.json>                 - Map font names to atlas image files (repeatable; later files win)\n"
+        "    --sprite-map <map.json>               - Map sprite/texture names to image files (repeatable; later files win)\n"
+        "    --code-map <map.json>                 - Map function names to native behaviours (repeatable; later files win)\n"
+        "    --code-patch <patch.json>             - Swap CODE/VARI/FUNC/SCPT/GLOB/STRG for mod-supplied versions\n"
+        "                                          (repeatable; later files win; needs its code-blob.bin)\n"
+        "    --audio-map <map.json>                - Map sound names to sound files (repeatable; later files win)\n"
+        "    --audio-root <dir>                    - Search dir for external audio files the bundle copy lacks\n"
+        "                                          (repeatable; tried in order; the game's own path wins when it exists;\n"
+        "                                          an entry that lists audio-root dirs overrides this for its target)\n"
+        "    --game-change-redirect <map.json>     - Map a requested game_change subpath to the file to load instead\n"
+        "                                          (repeatable; later files win; unmatched targets load as computed)\n"
+        "    --pack-manifest <packs.json>          - Map a data.win identity to that game's pack files\n"
+        "                                          (repeatable; later files win; a matched game uses exactly\n"
+        "                                          its entry, an unmatched game uses the pack flags above)\n"
 #ifdef ENABLE_VM_OPCODE_PROFILER
         "    --profile-opcodes                      - Rank which GML opcodes were executed the most\n"
 #endif
@@ -164,6 +181,17 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
         {"load-type", required_argument, nullptr, 999},
         {"disable-log-colours", no_argument, nullptr, 1003},
         {"disable-log-colors", no_argument, nullptr, 1003},
+        {"language", required_argument, nullptr, 1005},
+        {"string-pack", required_argument, nullptr, 1006},
+        {"font-map", required_argument, nullptr, 1007},
+        {"sprite-map", required_argument, nullptr, 1008},
+        {"code-map", required_argument, nullptr, 1009},
+        {"code-patch", required_argument, nullptr, 1015},
+        {"audio-map", required_argument, nullptr, 1010},
+        {"audio-root", required_argument, nullptr, 1014},
+        {"string-literals", required_argument, nullptr, 1011},
+        {"game-change-redirect", required_argument, nullptr, 1012},
+        {"pack-manifest", required_argument, nullptr, 1013},
 #ifdef ENABLE_VM_OPCODE_PROFILER
         {"profile-opcodes", no_argument, nullptr, 'Q'},
 #endif
@@ -512,6 +540,46 @@ void parseCommandLineArgs(CommandLineArgs* args, int argc, char* argv[]) {
             }
             case 1003:
                 args->disableLogColours = true;
+                break;
+            case 1005: {
+                // Any code is accepted; nothing is special-cased here.
+                size_t codeLen = strlen(optarg);
+                if (codeLen == 0 || codeLen > 64) {
+                    logError("Invalid --language value '%s' (must be 1..64 characters)\n", optarg);
+                    exit(1);
+                }
+                args->languageOverride = optarg;
+                break;
+            }
+            case 1006:
+                arrput(args->stringPackPaths, optarg);
+                break;
+            case 1007:
+                arrput(args->fontMapPaths, optarg);
+                break;
+            case 1008:
+                arrput(args->spriteMapPaths, optarg);
+                break;
+            case 1009:
+                arrput(args->codeMapPaths, optarg);
+                break;
+            case 1015:
+                arrput(args->codePatchPaths, optarg);
+                break;
+            case 1010:
+                arrput(args->audioMapPaths, optarg);
+                break;
+            case 1011:
+                arrput(args->stringLiteralPaths, optarg);
+                break;
+            case 1012:
+                arrput(args->gameChangeRedirectPaths, optarg);
+                break;
+            case 1013:
+                arrput(args->packManifestPaths, optarg);
+                break;
+            case 1014:
+                arrput(args->audioRootPaths, optarg);
                 break;
             default:
                 printUsage(argv[0]);

@@ -65,6 +65,12 @@ struct AudioSystem {
     float listenerX, listenerY, listenerZ;
     AudioGroupGain* groupGains;
     uint32_t groupGainCount;
+    // Generic external-audio search roots (--audio-root flag / pack manifest
+    // class "audio-root"): directories consulted only when a requested
+    // external audio file is absent from the loaded bundle. Owned by the
+    // audio system; installed through AudioSystem_setExternalRoots (see
+    // audio_root.h). NULL means the game's own resolution is used unchanged.
+    char** externalRoots;
 };
 
 static inline int32_t AudioSystem_soundGroup(const AudioSystem* audio, int32_t soundIndex) {

@@ -199,6 +199,7 @@ typedef struct {
 typedef struct {
     uint32_t count;
     Sound* sounds;
+    uint32_t parsedCount; // number of sounds loaded from SOND; slots >= parsedCount are runtime-allocated and own their `name`
 } Sond;
 
 // ===[ AGRP - Audio Groups ]===
@@ -908,6 +909,7 @@ struct DataWin {
     uint8_t* bytecodeBuffer;     // owned copy of CODE bytecode blob
     // Absolute file offset of bytecodeBuffer[0], we need this because data.win stores absolute offsets (from the beginning of the data.win file) instead of relative offsets
     size_t bytecodeBufferBase;
+    char* codePatchStrings;     // owned string block for --code-patch names absent from STRG (nullptr when no patch applied)
 
     Gen8 gen8;
     Optn optn;

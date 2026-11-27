@@ -640,6 +640,7 @@ static void parseSOND(BinaryReader* reader, DataWin* dw) {
     uint32_t count;
     uint32_t* ptrs = readPointerTable(reader, &count);
     s->count = count;
+    s->parsedCount = count;
 
     if (count == 0) { free(ptrs); s->sounds = nullptr; return; }
 
@@ -3174,7 +3175,13 @@ void DataWin_free(DataWin* dw) {
         free(dw->extn.extensions);
     }
 
-    // SOND
+    // SOND (slots >= parsedCount are runtime-allocated by the audio map
+    // and own their synthesized name, mirroring runtime SPRT slots)
+    if (dw->sond.sounds) {
+        repeat(dw->sond.count, i) {
+            if (i >= dw->sond.parsedCount) free((char*) dw->sond.sounds[i].name);
+        }
+    }
     free(dw->sond.sounds);
 
     // AGRP
@@ -3345,6 +3352,7 @@ void DataWin_free(DataWin* dw) {
     if (!dw->mappedFile)
         free(dw->strgBuffer);
     free(dw->bytecodeBuffer);
+    free(dw->codePatchStrings);
 
     // Close the lazy-load file handle (only open when lazyLoadRooms/lazyLoadTextures was enabled)
     if (dw->lazyLoadFile != nullptr) {

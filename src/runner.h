@@ -14,6 +14,9 @@
 #include "spatial_grid.h"
 #include "runner_gamepad.h"
 #include "runner_mouse.h"
+#include "string_pack.h"
+#include "audio_map.h"
+#include "code_map.h"
 #include "vm.h"
 #include "random.h"
 
@@ -906,6 +909,24 @@ struct Runner {
     // GameMaker launcher parameters
     // Just like the original runner, argv[0] is included in gameArgs
     char** gameArgs;
+
+    // ===[ Generic mod-loading: string-pack provider + language override ]===
+    // Owned override reported by os_get_language(). NULL = report the default.
+    char* languageOverride;
+    // String-pack entries loaded from --string-pack files (stb_ds string hash).
+    // NULL = no packs. Entries override game string lookups regardless of slot.
+    StringPackEntry* stringPack;
+    // Literal-rewrite entries loaded from --string-literals files (same table
+    // shape, separate namespace). NULL = no literal files. Slots repointed at
+    // load borrow these values; this table is freed only by Runner_free, after
+    // every DataWin that borrowed from it is gone.
+    StringPackEntry* stringLiterals;
+    // Code-map entries loaded from --code-map files (stb_ds string hash).
+    // NULL = no maps. Entries bind game function names to native behaviours.
+    CodeMapEntry* codeMap;
+    // Audio-map entries loaded from --audio-map files (stb_ds string hash).
+    // NULL = no maps. Entries redirect game sound names to staged files.
+    AudioMapEntry* audioMap;
 
     // Offset between game start time and nowNanos()
     uint64_t gameStartTime;

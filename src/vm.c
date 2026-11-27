@@ -3,6 +3,7 @@
 #include "instance.h"
 #include "runner.h"
 #include "binary_utils.h"
+#include "code_map.h"
 #include "utils.h"
 #include "wad_versions.h"
 #include "profiler.h"
@@ -2002,6 +2003,9 @@ static void handleDup(VMContext* ctx, uint32_t instr) {
 static void handleCall(VMContext* ctx, uint32_t instr, const uint8_t* extraData) {
     int32_t argCount = instr & 0xFFFF;
     uint32_t funcIndex = resolveFuncOperand(extraData);
+    if (!(ctx->dataWin->func.functionCount > funcIndex)) {
+        logWarn("VM: [%s] CALL funcIndex %u out of range (functionCount %u, args %d)\n", ctx->currentCodeName, funcIndex, ctx->dataWin->func.functionCount, argCount);
+    }
     require(ctx->dataWin->func.functionCount > funcIndex);
 
     // Pop arguments from stack (args pushed right-to-left, so first arg is on top)
@@ -2163,12 +2167,18 @@ static void handleCallV(VMContext* ctx, uint32_t instr) {
         if (rawArg >= 0 && ctx->dataWin->func.functionCount > (uint32_t) rawArg) {
             const char* funcName = ctx->dataWin->func.functions[rawArg].name;
             if (funcName != nullptr) {
-                ptrdiff_t idx = shgeti(ctx->codeIndexByName, (char*) funcName);
-                if (idx >= 0) {
-                    codeIndex = ctx->codeIndexByName[idx].value;
+                // A code-map override wins over script code here too.
+                BuiltinFunc coerced = CodeMap_nativeForName(funcName);
+                if (coerced != nullptr) {
+                    builtin = coerced;
                 } else {
-                    ptrdiff_t bidx = shgeti(ctx->builtinMap, (char*) funcName);
-                    if (bidx >= 0) builtin = ctx->builtinMap[bidx].value;
+                    ptrdiff_t idx = shgeti(ctx->codeIndexByName, (char*) funcName);
+                    if (idx >= 0) {
+                        codeIndex = ctx->codeIndexByName[idx].value;
+                    } else {
+                        ptrdiff_t bidx = shgeti(ctx->builtinMap, (char*) funcName);
+                        if (bidx >= 0) builtin = ctx->builtinMap[bidx].value;
+                    }
                 }
             }
         }

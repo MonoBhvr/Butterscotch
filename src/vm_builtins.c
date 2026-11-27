@@ -2,6 +2,7 @@
 #include "physics/physics.h"
 #include "video.h"
 #include "binary_utils.h"
+#include "code_map.h"
 #include "gml_array.h"
 #include "instance.h"
 #include "json_reader.h"
@@ -2436,6 +2437,17 @@ static RValue builtin_typeof(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t 
 
 // ===[ STRING FUNCTIONS ]===
 
+static RValue builtin_string_concat(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (argCount <= 0) return RValue_makeOwnedString(safeStrdup(""));
+    StringBuilder result = StringBuilder_create(64);
+    for (int32_t i = 0; i < argCount; i++) {
+        char* part = RValue_toString(args[i], ctx->runner->dataWin);
+        StringBuilder_append(&result, part);
+        free(part);
+    }
+    return RValue_makeOwnedString(result.buffer);
+}
+
 static RValue builtin_string_upper(MAYBE_UNUSED VMContext* ctx, RValue* args, int32_t argCount) {
     REQUIRE_ARGC_AT_LEAST("string_upper", 1, RValue_makeOwnedString(safeStrdup("")));
     char* result = RValue_toString(args[0], ctx->runner->dataWin);
@@ -3801,6 +3813,7 @@ static RValue builtin_room_goto(VMContext* ctx, RValue* args, int32_t argCount) 
     REQUIRE_ARGC_AT_LEAST("room_goto", 1, RValue_makeUndefined());
     Runner* runner = (Runner *)requireNotNullMessage(ctx->runner, "VM: room_goto called but no runner!");
     runner->pendingRoom = RValue_toInt32(args[0]);
+    logWarn("VM: [room] room_goto %d caller=%s\n", runner->pendingRoom, VM_getCallerName(ctx));
     return RValue_makeUndefined();
 }
 
@@ -4608,6 +4621,10 @@ static RValue builtin_method(VMContext* ctx, MAYBE_UNUSED RValue* args, int32_t 
         // The pattern seems to be the following:
         // * method(-1, codeIndex)
         // * method(instanceId, method handle)
+        if (codeIndexOrMethod.method != nullptr && codeIndexOrMethod.method->builtin != nullptr) {
+            // Rebinding a native-backed method keeps the native entry point.
+            return RValue_makeMethod(GMLMethod_createBuiltin((BuiltinFunc) codeIndexOrMethod.method->builtin, instanceToBeBound));
+        }
         return RValue_makeMethodFromCodeIndexAndInstanceId(codeIndexOrMethod.method->codeIndex, instanceToBeBound);
     } else {
         // In GMS2 BC17+, function references are pushed via `Push.i <funcIdx>` where funcIdx is an index into the FUNC chunk (patched in by patchReferenceOperands). Resolve funcIdx -> codeIndex via function name lookup (same flow as Call.i).
@@ -4615,6 +4632,16 @@ static RValue builtin_method(VMContext* ctx, MAYBE_UNUSED RValue* args, int32_t 
         if (codeIndex >= 0 && (uint32_t) codeIndex < ctx->dataWin->func.functionCount) {
             const char* funcName = ctx->dataWin->func.functions[codeIndex].name;
             if (funcName != nullptr) {
+                // A code-map override wins here too, so a captured method
+                // reference dispatches to the native instead of script code.
+                BuiltinFunc mapped = CodeMap_nativeForName(funcName);
+                if (mapped != nullptr) {
+                    if (instanceToBeBound == INSTANCE_SELF) {
+                        instanceToBeBound = ((Instance *)requireNotNullMessage(ctx->currentInstance, "Trying to bind method to INSTANCE_SELF while there isn't a instance in the current context!"))->instanceId;
+                    }
+                    logInfo("Code map: method binding '%s' captured as native\n", funcName);
+                    return RValue_makeMethod(GMLMethod_createBuiltin(mapped, instanceToBeBound));
+                }
                 ptrdiff_t idx = shgeti(ctx->codeIndexByName, (char*) funcName);
                 if (idx >= 0) {
                     codeIndex = ctx->codeIndexByName[idx].value;
@@ -4648,6 +4675,22 @@ static RValue builtin_script_execute(VMContext* ctx, RValue* args, int32_t argCo
 
 #if IS_WAD17_OR_HIGHER_ENABLED
     if (args[0].type == RVALUE_METHOD) {
+        // A native-backed method (e.g. a code-map override captured via
+        // method()) dispatches to its native entry point directly, with
+        // the bound instance swapped in exactly as for script code.
+        if (args[0].method != nullptr && args[0].method->builtin != nullptr) {
+            BuiltinFunc bf = (BuiltinFunc) args[0].method->builtin;
+            Instance* savedInstance = ctx->currentInstance;
+            if (args[0].method->boundInstanceId >= 0) {
+                Runner* runner = ctx->runner;
+                Instance* bound = hmget(runner->instancesById, args[0].method->boundInstanceId);
+                if (bound != nullptr) ctx->currentInstance = bound;
+            }
+            RValue* scriptArgs = (argCount > 1) ? &args[1] : nullptr;
+            RValue nativeResult = bf(ctx, scriptArgs, argCount - 1);
+            ctx->currentInstance = savedInstance;
+            return nativeResult;
+        }
         // If it is a method value, we'll need to extract code index directly
         codeId = args[0].method->codeIndex;
     } else
@@ -4662,6 +4705,12 @@ static RValue builtin_script_execute(VMContext* ctx, RValue* args, int32_t argCo
         if (DataWin_isVersionAtLeast(ctx->dataWin, 2, 3, 0, 0) && rawArg >= 0 && ctx->dataWin->func.functionCount > (uint32_t) rawArg) {
             const char* funcName = ctx->dataWin->func.functions[rawArg].name;
             if (funcName != nullptr) {
+                // A code-map override wins over script code here too.
+                BuiltinFunc mapped = CodeMap_nativeForName(funcName);
+                if (mapped != nullptr) {
+                    RValue* scriptArgs = (argCount > 1) ? &args[1] : nullptr;
+                    return mapped(ctx, scriptArgs, argCount - 1);
+                }
                 ptrdiff_t idx = shgeti(ctx->codeIndexByName, (char*) funcName);
                 if (idx >= 0) {
                     codeId = ctx->codeIndexByName[idx].value;
@@ -4764,8 +4813,14 @@ static RValue builtin_call_cancel(VMContext* ctx, RValue* args, int32_t argCount
 
 // ===[ OS FUNCTIONS ]===
 
-static RValue builtin_os_get_language(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
-    return RValue_makeOwnedString(safeStrdup("en"));
+static RValue builtin_os_get_language(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    // Generic language override (--language): report the caller-supplied code
+    // verbatim. No code is special-cased; NULL means the default report.
+    const char* lang = "en";
+    if (ctx != nullptr && ctx->runner != nullptr && ctx->runner->languageOverride != nullptr) {
+        lang = ctx->runner->languageOverride;
+    }
+    return RValue_makeOwnedString(safeStrdup(lang));
 }
 
 static RValue builtin_os_get_region(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
@@ -5033,6 +5088,15 @@ static RValue builtin_ds_map_replace(VMContext* ctx, RValue* args, int32_t argCo
 static RValue builtin_ds_map_find_value(VMContext* ctx, RValue* args, int32_t argCount) {
     REQUIRE_ARGC_AT_LEAST("ds_map_find_value", 2, RValue_makeUndefined());
     Runner* runner = ctx->runner;
+    // Generic string-pack override: a pack entry wins over any live map content,
+    // so packs apply regardless of which language slot (or map) the game queries.
+    // Pack keys are caller-supplied data; no key is special-cased here.
+    if (runner->stringPack != nullptr && args[1].type == RVALUE_STRING && args[1].string != nullptr) {
+        const char* packValue = StringPack_lookup(runner->stringPack, args[1].string);
+        if (packValue != nullptr) {
+            return RValue_makeOwnedString(safeStrdup(packValue));
+        }
+    }
     int32_t id = RValue_toInt32(args[0]);
     DsMapEntry** mapPtr = dsMapGet(runner, id);
     if (mapPtr == nullptr) return RValue_makeUndefined();
@@ -18979,6 +19043,27 @@ static RValue builtin_json_decode(VMContext* ctx, RValue* args, int32_t argCount
     RValue result = jsonDecodeValue(ctx, json);
     JsonReader_free(json);
 
+    // Generic string-pack merge at load: fold pack entries into every decoded
+    // top-level table so the override is present in the map itself, regardless
+    // of which language slot the game just loaded. Existing keys are replaced,
+    // missing keys are added.
+    if (runner->stringPack != nullptr && (result.type == RVALUE_REAL || result.type == RVALUE_INT32)) {
+        DsMapEntry** packMapPtr = dsMapGet(runner, RValue_toInt32(result));
+        if (packMapPtr != nullptr && *packMapPtr != nullptr) {
+            repeat(shlen(runner->stringPack), i) {
+                const char* packKey = runner->stringPack[i].key;
+                RValue packVal = RValue_makeOwnedString(safeStrdup(runner->stringPack[i].value));
+                ptrdiff_t packIdx = shgeti(*packMapPtr, packKey);
+                if (packIdx >= 0) {
+                    RValue_free(&(*packMapPtr)[packIdx].value);
+                    (*packMapPtr)[packIdx].value = packVal;
+                } else {
+                    shput(*packMapPtr, safeStrdup(packKey), packVal);
+                }
+            }
+        }
+    }
+
     // result should be a ds_map ID (from the top-level object)
     if (result.type == RVALUE_REAL || result.type == RVALUE_INT32) {
         return result;
@@ -22686,6 +22771,7 @@ static void video_process(Runner* runner) {
             runner->audioSystem->vtable->stopSound(runner->audioSystem, videoAudioInstanceId);
         }
         dispatchVideoAsync(runner, "video_end");
+        logWarn("VM: [video] video_end dispatched\n");
         return;
     }
     if (videoSurfId != 0) {
@@ -22741,6 +22827,7 @@ static RValue builtin_video_open(VMContext* ctx, RValue* args, MAYBE_UNUSED int3
     video_w = videoDecoder->vtable->width(videoDecoder);
     video_h = videoDecoder->vtable->height(videoDecoder);
     videoAudioStart(runner, url);
+    logWarn("VM: [video] open ok caller=%s\n", VM_getCallerName(ctx));
     free(filePath);
     free(url);
 
@@ -22777,7 +22864,7 @@ static RValue builtin_video_close(VMContext* ctx, RValue* args, MAYBE_UNUSED int
 }
 
 static RValue builtin_video_draw(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
-    if (videoSurfId == 0 && videoRunnin) videoSurfId = Renderer_createSurface(ctx->runner->renderer, video_w, video_h);
+    if (videoSurfId == 0 && videoRunnin) { videoSurfId = Renderer_createSurface(ctx->runner->renderer, video_w, video_h); logWarn("VM: [video] first surface %dx%d caller=%s\n", video_w, video_h, VM_getCallerName(ctx)); }
     if (videoSurfId != 0 && videoRunnin) video_process(ctx->runner);
     GMLArray* out = GMLArray_create(ctx->dataWin, 2);
     *GMLArray_slot(out, 1) = RValue_makeReal(videoSurfId);
@@ -23201,6 +23288,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "bool", builtin_bool);
     VM_registerBuiltin(ctx, "string_upper", builtin_string_upper);
     VM_registerBuiltin(ctx, "string_lower", builtin_string_lower);
+    VM_registerBuiltin(ctx, "string_concat", builtin_string_concat);
     VM_registerBuiltin(ctx, "string_trim_start", builtin_string_trim_start);
     VM_registerBuiltin(ctx, "string_copy", builtin_string_copy);
     VM_registerBuiltin(ctx, "string_pos", builtin_string_pos);

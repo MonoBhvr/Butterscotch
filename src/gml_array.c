@@ -131,8 +131,15 @@ void GMLArray_growTo(GMLArray* arr, int32_t minLength) {
 
 
 char* GMLArray_toStringFancy(const GMLArray* arr, DataWin* dataWin) {
+    // Debug logs only; the game loop is single-threaded. Cyclic arrays
+    // (an array holding itself, directly or through a struct) would
+    // otherwise recurse until the stack blows up and kills the process.
+    static int fancyDepth = 0;
     if (arr == nullptr)
         return safeStrdup("[]");
+    if (fancyDepth >= 6)
+        return safeStrdup("[ ... ]");
+    fancyDepth++;
 
     size_t capacity = 128;
     size_t length = 0;
@@ -198,5 +205,6 @@ char* GMLArray_toStringFancy(const GMLArray* arr, DataWin* dataWin) {
     #undef ENSURE_SPACE
     #undef APPEND_STRING
 
+    fancyDepth--;
     return buf;
 }

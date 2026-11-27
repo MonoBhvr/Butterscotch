@@ -18,6 +18,11 @@
 #include <libavutil/samplefmt.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
+#include <sys/stat.h>
+
+// Skip re-extracting the video's audio track when the cached wav is newer
+// than the source file (extraction decodes the whole track on the main
+// thread, which freezes the game for seconds on every video open).
 
 //fixes sdmc:/ (switch and vita)
 static char* ffmpegFileUrl(const char* path) {
@@ -329,7 +334,7 @@ static bool ffmpegVideoDecoderOpen(VideoDecoder* decoder, const char* url) {
         d->videoCodecCtx = avcodec_alloc_context3(videoCodec);
         if (d->videoCodecCtx != nullptr) {
             if (avcodec_parameters_to_context(d->videoCodecCtx, d->videoStream->codecpar) == 0) {
-                d->videoCodecCtx->thread_count = 1;
+                d->videoCodecCtx->thread_count = 1; // single-threaded: the frame-consume loop is not thread-safe (black freeze with auto threads)
                 if (avcodec_open2(d->videoCodecCtx, videoCodec, nullptr) == 0) d->hasVideo = true;
             }
             if (!d->hasVideo) {
@@ -550,10 +555,24 @@ static bool videoAudioExtract(VideoWavWriter* w, const char* url) {
     return ok;
 }
 
+static bool videoAudioCacheFresh(const char* wavAbsPath, const char* srcPath) {
+    struct stat wavSt, srcSt;
+    if (stat(wavAbsPath, &wavSt) != 0) return false;
+    if (wavSt.st_size <= 44) return false; // header-only, not a real extraction
+    if (srcPath == nullptr) return true;
+    if (strncmp(srcPath, "file:", 5) == 0) srcPath += 5; // ffmpeg URL form
+    if (stat(srcPath, &srcSt) != 0) return true; // source unreadable: trust cache
+    return wavSt.st_mtime >= srcSt.st_mtime;
+}
+
 static bool ffmpegVideoDecoderExtractAudio(VideoDecoder* decoder, Runner* runner, const char* url) {
     if (runner == nullptr || runner->fileSystem == nullptr) return false;
     const char* wavPath = "butterscotch_video_extract.wav";
     char* absPath = runner->fileSystem->vtable->resolvePath(runner->fileSystem, wavPath);
+    if (videoAudioCacheFresh(absPath, url)) {
+        free(absPath);
+        return true;
+    }
     VideoWavWriter writer;
     videoWavWriterOpen(&writer, absPath, VIDEO_AUDIO_CHANNELS, VIDEO_AUDIO_SAMPLE_RATE);
     bool extracted = videoAudioExtract(&writer, url);

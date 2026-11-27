@@ -50,6 +50,9 @@ static inline int getopt_long(int argc, char *const argv_const[],
                               const char *optstring,
                               const struct option *longopts, int *longindex) {
     (void)optstring;
+    /* glibc compatibility: optind == 0 requests reinitialization. */
+    if (optind == 0)
+        optind = 1;
     char **argv = (char **)argv_const; /* permutation requires reordering */
 
     /*

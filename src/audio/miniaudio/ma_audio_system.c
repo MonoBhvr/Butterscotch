@@ -33,6 +33,7 @@
 #endif
 
 #include "ma_audio_system.h"
+#include "audio_root.h"
 #include "data_win.h"
 #include "utils.h"
 
@@ -101,7 +102,8 @@ static char* resolveExternalPath(MaAudioSystem* ma, Sound* sound) {
         snprintf(filename, sizeof(filename), "%s.ogg", file);
     }
 
-    return ma->fileSystem->vtable->resolvePath(ma->fileSystem, filename);
+    char* resolved = ma->fileSystem->vtable->resolvePath(ma->fileSystem, filename);
+    return AudioRoot_resolveFile(ma->base.externalRoots, filename, resolved);
 }
 
 // ===[ Vtable Implementations ]===
@@ -829,9 +831,12 @@ static void maGroupLoad(AudioSystem* audio, int32_t groupIndex) {
 
         // The original runner does not care if the file doesn't exist (this may happen if someone uses "audio_group_load" on a non-existent group)
         FileSystem* fileSystem = ((MaAudioSystem*)audio)->fileSystem;
-        if (!fileSystem->vtable->fileExists(fileSystem, buf)) {
+        char* groupPath = fileSystem->vtable->resolvePath(fileSystem, buf);
+        groupPath = AudioRoot_resolveFile(audio->externalRoots, buf, groupPath);
+        if (!AudioRoot_fileExists(groupPath)) {
             logWarn("Audio: Wanted to load Audio Group %d, but Audio Group %d does not exist in the file system!\n", groupIndex, groupIndex);
             free(buf);
+            free(groupPath);
             DataWin* dw = (DataWin *)safeCalloc(1, sizeof(DataWin));
             arrput(audio->audioGroups, dw);
             return;
@@ -842,7 +847,7 @@ static void maGroupLoad(AudioSystem* audio, int32_t groupIndex) {
         options.lazyLoadAudio = audio->dw->lazyLoadAudio;
         if (audio->dw->mappedFile)
             options.loadType = DATAWINLOADTYPE_MAP_FILE;
-        DataWin *audioGroup = DataWin_parse(((MaAudioSystem*)audio)->fileSystem->vtable->resolvePath(((MaAudioSystem*)audio)->fileSystem, buf), options);
+        DataWin *audioGroup = DataWin_parse(groupPath, options);
         arrput(audio->audioGroups, audioGroup);
         free(buf);
     } else {
@@ -874,6 +879,7 @@ static int32_t maCreateStream(AudioSystem* audio, const char* filename) {
     }
 
     char* resolved = ma->fileSystem->vtable->resolvePath(ma->fileSystem, filename);
+    resolved = AudioRoot_resolveFile(ma->base.externalRoots, filename, resolved);
     if (resolved == nullptr) {
         logWarn("Audio: Could not resolve path for stream '%s'\n", filename);
         return -1;
