@@ -2785,15 +2785,9 @@ RuntimeLayer* Runner_findRuntimeLayerByName(Runner* runner, char* name) {
 
 RuntimeLayer* Runner_findRuntimeLayerById(Runner* runner, int32_t id) {
     size_t count = arrlenu(runner->runtimeLayers);
-    uint32_t bucket = ((uint32_t) id * UINT32_C(2654435761)) >> 22;
-    size_t hint = runner->runtimeLayerLookupHints[bucket];
-    if (hint < count && (int32_t) runner->runtimeLayers[hint].id == id)
-        return &runner->runtimeLayers[hint];
     repeat(count, i) {
-        if ((int32_t) runner->runtimeLayers[i].id == id) {
-            runner->runtimeLayerLookupHints[bucket] = i;
+        if ((int32_t) runner->runtimeLayers[i].id == id)
             return &runner->runtimeLayers[i];
-        }
     }
     return nullptr;
 }
